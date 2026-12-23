@@ -7,7 +7,7 @@
  * device-owned children). componentX() calls from children pass straight up to the app.
  *
  * Unreleased -- Home Hub scenes (Home, Away...) over the event connection: Refresh Scenes, Set Scene,
- *    "scene", "availableScenes" and "lastSceneResult" attributes. No background reads.
+ *    "scene" and "lastSceneResult" attributes. Nothing is sent until Refresh Scenes is first run.
  * v1.6.25 -- Version sync; spotlight motion brightness passthrough.
  * v1.6.24 -- Version sync; spotlight brightness and mode passthroughs.
  * v1.6.23 -- Version sync (dark mode button fix is in the app).
@@ -72,13 +72,12 @@ metadata {
             description: "Live event connection. Restart if events stop arriving."]]
         // Bare for the same reason as On/Off. Reads the Home Hub's scenes and changes nothing; run once before Set Scene.
         command "refreshScenes"
-        command "setScene", [[name: "scene*", type: "STRING", description: "Scene name or number, as listed in availableScenes (e.g. Home), or off for no scene."]]
+        command "setScene", [[name: "scene*", type: "STRING", description: "Scene name or number, as listed under State Variables (e.g. Home), or off for no scene."]]
         attribute "connectionStatus", "enum", ["disconnected", "connecting", "connected", "reconnecting"]
         attribute "recordingMode", "string"          // last preset loaded
         attribute "recordingEnabled", "enum", ["enabled", "disabled"]
         attribute "lastRecordingResult", "string"    // e.g. "6/6 OK"
-        attribute "scene", "string"                  // active Home Hub scene, or "off", as of the last Refresh/Set Scene
-        attribute "availableScenes", "string"        // e.g. "Home (1), Away (2)"
+        attribute "scene", "string"                  // active Home Hub scene, or "off"
         attribute "lastSceneResult", "string"        // "OK" or "Failed: <reason>"
         attribute "login", "string"                  // v1.6.19: "OK" or "Failed: <reason>"
     }
@@ -524,7 +523,10 @@ private void expirePendingCommands() {
 // ============================================================================
 // Home Hub scenes (Home, Away...), as reolink_aio does them: 603 lists the ids, 604 reads one
 // scene's name, 601 reads the active scene, 602 sets it. Hub-wide, so sent on the host channel with
-// no channel extension. Read only by Refresh Scenes and to confirm Set Scene, never in the background.
+// no channel extension. Once Refresh Scenes has been run, the active scene is re-read on a
+// cmd_id 623 push, on reconnect, and every 5 minutes in case a push is missed.
+// 623 is the privacy mode status and doesn't name the scene, but a Home Hub sends it (twice, under a
+// second apart) on each scene change; confirmed in a user's log.
 // ============================================================================
 @Field static final String SCENE_INFO_XML =
     '<?xml version="1.0" encoding="UTF-8" ?>\n<body>\n<sceneCfg version="1.1">\n<id>%d</id>\n</sceneCfg>\n</body>'
@@ -533,6 +535,13 @@ private void expirePendingCommands() {
     '<curSceneId>%d</curSceneId>\n</sceneModeCfg>\n</body>'
 @Field static final String SCENE_OFF_XML =
     '<?xml version="1.0" encoding="UTF-8" ?>\n<body>\n<sceneModeCfg version="1.1">\n<enable>0</enable>\n</sceneModeCfg>\n</body>'
+
+@Field static final long SCENE_READ_INTERVAL_MS = 300000L
+
+/** Scene names by id, e.g. [1: Home, 2: Away]. Empty until Refresh Scenes has been run. */
+private Map sceneMap() {
+    return state.availableScenes instanceof Map ? state.availableScenes : [:]
+}
 
 /** Sends a hub-wide scene command; the reply goes to handleSceneReply(). False if not connected. */
 private boolean sendSceneCommand(int cmdId, String bodyXml, Map ctx) {
@@ -558,11 +567,17 @@ def refreshScenes() {
     if (!sendSceneCommand(603, "", [scene: "list"])) sceneFailed("not connected to the hub", "scenes not read")
 }
 
+/** Re-reads only the active scene, in the background: a failure is logged at Full and retried on the next read. */
+def refreshActiveScene() {
+    rtPut("sceneReadAt", now())
+    sendSceneCommand(601, "", [scene: "active", quiet: true])
+}
+
 /** Sets a scene by name (any case) or number; "off" turns scene mode off. */
 def setScene(scene) {
     String wanted = scene?.toString()?.trim()
     if (!wanted) { sceneFailed("no scene given", "scene not changed"); return }
-    Map scenes = state.scenes ?: [:]
+    Map scenes = sceneMap()
     String id = scenes.find { it.value.toString().equalsIgnoreCase(wanted) }?.key ?: (scenes.containsKey(wanted) ? wanted : null)
     if (id == null && wanted.equalsIgnoreCase("off")) id = "off"
     if (id == null) {
@@ -601,14 +616,15 @@ private void handleSceneReply(Map ctx, Integer status, String body) {
             break
         case "active":
             if (status != 200 || findXmlValue(body, "enable") == null) {
-                sceneFailed("couldn't read the active scene (${why})", ctx.want ? "scene change not confirmed" : "active scene not read")
+                if (ctx.quiet) logF "Reolink Device Bridge (source ${state.sourceId}): active scene not read (${why})"
+                else sceneFailed("couldn't read the active scene (${why})", ctx.want ? "scene change not confirmed" : "active scene not read")
                 break
             }
             String id = findXmlValue(body, "enable") == "1" ? (findXmlValue(body, "curSceneId") ?: "unknown") : "off"
             String name = sceneLabel(id)
             sendEvent(name: "scene", value: name)
             if (ctx.want && ctx.want != id) sceneFailed("the hub still reports '${name}'", "scene not changed")
-            else sendEvent(name: "lastSceneResult", value: "OK")
+            else if (!ctx.quiet) sendEvent(name: "lastSceneResult", value: "OK")
             if (ctx.want == id) logN "Reolink Device Bridge (source ${state.sourceId}): scene set to ${name}"
             break
         case "set":
@@ -627,21 +643,22 @@ private void readNextSceneName(List ids, Map found) {
         return
     }
     if (!found) { sceneFailed("the hub returned no usable scenes", "scenes not read"); return }
-    state.scenes = found
-    state.remove("availableScenes")   // was a second copy of state.scenes in an early test version
-    sendEvent(name: "availableScenes", value: sceneList())
+    state.availableScenes = found
+    // Leftovers from early test versions, which kept the list twice.
+    state.remove("scenes")
+    device.deleteCurrentState("availableScenes")
     logN "Reolink Device Bridge (source ${state.sourceId}): scenes found: ${sceneList()}"
     if (!sendSceneCommand(601, "", [scene: "active"])) sceneFailed("connection lost", "active scene not read")
 }
 
 private String sceneList() {
-    return (state.scenes ?: [:]).collect { k, v -> "${v} (${k})" }.join(", ")
+    return sceneMap().collect { k, v -> "${v} (${k})" }.join(", ")
 }
 
 private String sceneLabel(String id) {
     if (id == "off") return "off"
     if (id == "0") return "schedule"   // the hub's weekly scene schedule is in charge
-    return (state.scenes ?: [:])[id] ?: "Scene ${id}"
+    return sceneMap()[id] ?: "Scene ${id}"
 }
 
 private List sceneIds(String xml) {
@@ -909,6 +926,7 @@ def sendKeepalive() {
             logF "Reolink Device Bridge (source ${state.sourceId}): keepalive sent, connection healthy"
             clearFlapIfCalm()
             expirePendingCommands()
+            if (sceneMap() && now() - ((rt().sceneReadAt ?: 0) as Long) >= SCENE_READ_INTERVAL_MS) refreshActiveScene()
         } catch (e) {
             log.warn "Reolink Device Bridge (source ${state.sourceId}): keepalive send failed: ${e.message}"
         }
@@ -992,6 +1010,9 @@ private void handlePushedEvent(int cmdId, String bodyText) {
             logF "Reolink Device Bridge (source ${state.sourceId}): failed to parse floodlight push: ${ex.message}"
         }
         rt().last291 = last
+    } else if (cmdId == 623 && sceneMap()) {
+        logF "Reolink Device Bridge (source ${state.sourceId}): cmd_id 623 push, reading the active scene"
+        runInMillis(1500, "refreshActiveScene")   // restarts on each push, so a pair gives one read
     } else {
         // Any cmd_id other than 33/145 is logged (raw cmd_id + a body
         // snippet) rather than dropped silently -- meaning if a doorbell
@@ -1225,6 +1246,7 @@ private void handleMessage(int cmdId, String bodyText) {
             }
             sendEvent(name: "connectionStatus", value: "connected")
             parent?.componentEventConnectionStatus(this, state.sourceId, "connected")
+            if (sceneMap()) runIn(5, "refreshActiveScene")
             break
         default:
             break

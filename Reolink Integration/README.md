@@ -19,7 +19,7 @@ This integration is also becoming Hubitat's built-in Reolink integration. This r
 - **Battery devices.** Battery level, charging status (charging / plugged in / not charging) and a one-line Battery Wired summary. Wired devices never show battery values.
 - **Manual recording.** Start a recording now from a rule (for example on motion), for a set number of seconds.
 - **NVR recording control.** A master record switch, plus named per-channel schedule presets that Hubitat modes or rules can load (for example "Away" and "Home").
-- **Home Hub scenes.** Switch the scenes already set up in the Reolink app (Home, Away and so on) from rules. On the hub's Device Bridge, run Refresh Scenes once, then use Set Scene. The active scene shows as the **scene** attribute, read when either command runs; a change made in the Reolink app shows after the next Refresh Scenes. Needs the live event connection.
+- **Home Hub scenes.** Switch the scenes already set up in the Reolink app (Home, Away and so on) from rules. On the hub's Device Bridge, run Refresh Scenes once, then use Set Scene. The active scene shows as the **scene** attribute and follows changes made in the Reolink app. Needs the live event connection.
 - **Capability detection.** A `supportedFeatures` attribute per device, read from the camera, shows what that model can actually do.
 - **Logging levels.** Errors Only (default), Normal or Full. Full turns itself off after 60 minutes.
 
