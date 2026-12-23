@@ -7,7 +7,7 @@
  * device-owned children). componentX() calls from children pass straight up to the app.
  *
  * Unreleased -- Home Hub scenes (Home, Away...) over the event connection: Refresh Scenes, Set Scene,
- *    "scene" and "lastSceneResult" attributes. Nothing is sent until Refresh Scenes is first run.
+ *    "scene", "availableScenes" and "lastSceneResult" attributes. Nothing is sent until Refresh Scenes is first run.
  * v1.6.25 -- Version sync; spotlight motion brightness passthrough.
  * v1.6.24 -- Version sync; spotlight brightness and mode passthroughs.
  * v1.6.23 -- Version sync (dark mode button fix is in the app).
@@ -72,12 +72,13 @@ metadata {
             description: "Live event connection. Restart if events stop arriving."]]
         // Bare for the same reason as On/Off. Reads the Home Hub's scenes and changes nothing; run once before Set Scene.
         command "refreshScenes"
-        command "setScene", [[name: "scene*", type: "STRING", description: "Scene name or number, as listed under State Variables (e.g. Home), or off for no scene."]]
+        command "setScene", [[name: "scene*", type: "STRING", description: "Scene name or number, as listed in availableScenes (e.g. Home), or off for no scene."]]
         attribute "connectionStatus", "enum", ["disconnected", "connecting", "connected", "reconnecting"]
         attribute "recordingMode", "string"          // last preset loaded
         attribute "recordingEnabled", "enum", ["enabled", "disabled"]
         attribute "lastRecordingResult", "string"    // e.g. "6/6 OK"
         attribute "scene", "string"                  // active Home Hub scene, or "off"
+        attribute "availableScenes", "string"        // e.g. "Home (1), Away (2)"
         attribute "lastSceneResult", "string"        // "OK" or "Failed: <reason>"
         attribute "login", "string"                  // v1.6.19: "OK" or "Failed: <reason>"
     }
@@ -572,7 +573,7 @@ def setScene(scene) {
     String id = scenes.find { it.value.toString().equalsIgnoreCase(wanted) }?.key ?: (scenes.containsKey(wanted) ? wanted : null)
     if (id == null && wanted.equalsIgnoreCase("off")) id = "off"
     if (id == null) {
-        sceneFailed(scenes ? "no scene '${wanted}' (this hub has: ${state.availableScenes})" : "run Refresh Scenes first", "scene not changed")
+        sceneFailed(scenes ? "no scene '${wanted}' (this hub has: ${sceneList()})" : "run Refresh Scenes first", "scene not changed")
         return
     }
     String xml = id == "off" ? SCENE_OFF_XML : String.format(SCENE_SET_XML, id as Integer)
@@ -635,10 +636,15 @@ private void readNextSceneName(List ids, Map found) {
     }
     if (!found) { sceneFailed("the hub returned no usable scenes", "scenes not read"); return }
     state.scenes = found
-    state.availableScenes = found.collect { k, v -> "${v} (${k})" }.join(", ")
-    logN "Reolink Device Bridge (source ${state.sourceId}): scenes found: ${state.availableScenes}"
+    state.remove("availableScenes")   // was a second copy of state.scenes in an early test version
+    sendEvent(name: "availableScenes", value: sceneList())
+    logN "Reolink Device Bridge (source ${state.sourceId}): scenes found: ${sceneList()}"
     rtPut("sceneReadAt", now())
     if (!sendSceneCommand(601, "", [scene: "active", report: true])) sceneFailed("connection lost", "active scene not read")
+}
+
+private String sceneList() {
+    return (state.scenes ?: [:]).collect { k, v -> "${v} (${k})" }.join(", ")
 }
 
 private String sceneLabel(String id) {
