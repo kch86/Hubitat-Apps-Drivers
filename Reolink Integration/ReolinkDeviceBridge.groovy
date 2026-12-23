@@ -7,7 +7,7 @@
  * device-owned children). componentX() calls from children pass straight up to the app.
  *
  * Unreleased -- Home Hub scenes (Home, Away...) over the event connection: Refresh Scenes, Set Scene,
- *    "scene", "availableScenes" and "lastSceneResult" attributes. Nothing is sent until Refresh Scenes is first run.
+ *    "scene", "availableScenes" and "lastSceneResult" attributes. No background reads.
  * v1.6.25 -- Version sync; spotlight motion brightness passthrough.
  * v1.6.24 -- Version sync; spotlight brightness and mode passthroughs.
  * v1.6.23 -- Version sync (dark mode button fix is in the app).
@@ -77,7 +77,7 @@ metadata {
         attribute "recordingMode", "string"          // last preset loaded
         attribute "recordingEnabled", "enum", ["enabled", "disabled"]
         attribute "lastRecordingResult", "string"    // e.g. "6/6 OK"
-        attribute "scene", "string"                  // active Home Hub scene, or "off"
+        attribute "scene", "string"                  // active Home Hub scene, or "off", as of the last Refresh/Set Scene
         attribute "availableScenes", "string"        // e.g. "Home (1), Away (2)"
         attribute "lastSceneResult", "string"        // "OK" or "Failed: <reason>"
         attribute "login", "string"                  // v1.6.19: "OK" or "Failed: <reason>"
@@ -524,7 +524,7 @@ private void expirePendingCommands() {
 // ============================================================================
 // Home Hub scenes (Home, Away...), as reolink_aio does them: 603 lists the ids, 604 reads one
 // scene's name, 601 reads the active scene, 602 sets it. Hub-wide, so sent on the host channel with
-// no channel extension. Only used once Refresh Scenes has been run on this device.
+// no channel extension. Read only by Refresh Scenes and to confirm Set Scene, never in the background.
 // ============================================================================
 @Field static final String SCENE_INFO_XML =
     '<?xml version="1.0" encoding="UTF-8" ?>\n<body>\n<sceneCfg version="1.1">\n<id>%d</id>\n</sceneCfg>\n</body>'
@@ -533,7 +533,6 @@ private void expirePendingCommands() {
     '<curSceneId>%d</curSceneId>\n</sceneModeCfg>\n</body>'
 @Field static final String SCENE_OFF_XML =
     '<?xml version="1.0" encoding="UTF-8" ?>\n<body>\n<sceneModeCfg version="1.1">\n<enable>0</enable>\n</sceneModeCfg>\n</body>'
-@Field static final long SCENE_READ_INTERVAL_MS = 300000L   // picks up scene changes made in the Reolink app
 
 /** Sends a hub-wide scene command; the reply goes to handleSceneReply(). False if not connected. */
 private boolean sendSceneCommand(int cmdId, String bodyXml, Map ctx) {
@@ -557,12 +556,6 @@ private boolean sendSceneCommand(int cmdId, String bodyXml, Map ctx) {
 /** Reads the scene list, then each name, then the active scene. */
 def refreshScenes() {
     if (!sendSceneCommand(603, "", [scene: "list"])) sceneFailed("not connected to the hub", "scenes not read")
-}
-
-/** Reads only the active scene. */
-def refreshActiveScene() {
-    rtPut("sceneReadAt", now())
-    sendSceneCommand(601, "", [scene: "active"])
 }
 
 /** Sets a scene by name (any case) or number; "off" turns scene mode off. */
@@ -608,15 +601,14 @@ private void handleSceneReply(Map ctx, Integer status, String body) {
             break
         case "active":
             if (status != 200 || findXmlValue(body, "enable") == null) {
-                if (ctx.want || ctx.report) sceneFailed("couldn't read the active scene (${why})", ctx.want ? "scene change not confirmed" : "active scene not read")
-                else logF "Reolink Device Bridge (source ${state.sourceId}): active scene not read (${why})"
+                sceneFailed("couldn't read the active scene (${why})", ctx.want ? "scene change not confirmed" : "active scene not read")
                 break
             }
             String id = findXmlValue(body, "enable") == "1" ? (findXmlValue(body, "curSceneId") ?: "unknown") : "off"
             String name = sceneLabel(id)
             sendEvent(name: "scene", value: name)
             if (ctx.want && ctx.want != id) sceneFailed("the hub still reports '${name}'", "scene not changed")
-            else if (ctx.want || ctx.report) sendEvent(name: "lastSceneResult", value: "OK")
+            else sendEvent(name: "lastSceneResult", value: "OK")
             if (ctx.want == id) logN "Reolink Device Bridge (source ${state.sourceId}): scene set to ${name}"
             break
         case "set":
@@ -639,8 +631,7 @@ private void readNextSceneName(List ids, Map found) {
     state.remove("availableScenes")   // was a second copy of state.scenes in an early test version
     sendEvent(name: "availableScenes", value: sceneList())
     logN "Reolink Device Bridge (source ${state.sourceId}): scenes found: ${sceneList()}"
-    rtPut("sceneReadAt", now())
-    if (!sendSceneCommand(601, "", [scene: "active", report: true])) sceneFailed("connection lost", "active scene not read")
+    if (!sendSceneCommand(601, "", [scene: "active"])) sceneFailed("connection lost", "active scene not read")
 }
 
 private String sceneList() {
@@ -918,7 +909,6 @@ def sendKeepalive() {
             logF "Reolink Device Bridge (source ${state.sourceId}): keepalive sent, connection healthy"
             clearFlapIfCalm()
             expirePendingCommands()
-            if (state.scenes && now() - ((rt().sceneReadAt ?: 0) as Long) > SCENE_READ_INTERVAL_MS) refreshActiveScene()
         } catch (e) {
             log.warn "Reolink Device Bridge (source ${state.sourceId}): keepalive send failed: ${e.message}"
         }
@@ -1235,7 +1225,6 @@ private void handleMessage(int cmdId, String bodyText) {
             }
             sendEvent(name: "connectionStatus", value: "connected")
             parent?.componentEventConnectionStatus(this, state.sourceId, "connected")
-            if (state.scenes) runIn(5, "refreshActiveScene")
             break
         default:
             break
